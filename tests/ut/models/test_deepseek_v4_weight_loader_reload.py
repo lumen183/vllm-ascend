@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Exercise real Sink loaders, checkpoint mappings and layerwise reload on CPU.
+"""Exercise expert and Sink loaders, checkpoint mappings and layerwise reload on CPU.
 
 TP sharding belongs to load_weights, before the parameter's current loader is
 called. Direct copy_ bypasses the reload wrapper and
 loses updates made while the parameter is on meta.
 """
 
-from types import SimpleNamespace
+from importlib import import_module
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -173,3 +174,50 @@ def test_attention_sink_layerwise_reload(sink_path):
         torch.testing.assert_close(sink.detach(), _expected_sink(new_weight, 2, 1))
         torch.testing.assert_close(original_param.detach(), sink.detach())
     assert not torch.equal(original_param.detach(), original_value)
+
+
+@pytest.mark.parametrize("path", ["target", "mtp", "v41"])
+def test_only_local_experts_reported_as_loaded(monkeypatch, path):
+    module: ModuleType = target_module
+    cls = target_module.AscendDeepseekV4ForCausalLM
+    if path == "mtp":
+        module = mtp_module
+        cls = mtp_module.DeepSeekV4MTP
+    elif path == "v41":
+        pytest.importorskip("vllm.transformers_utils.configs.deepseek_v41")
+        module = import_module("vllm_ascend.models.deepseek_v41.model")
+        cls = module.AscendDeepseekV41LLMForCausalLM
+
+    monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(module, "get_ascend_config", lambda: SimpleNamespace(mix_placement=False))
+    if path != "mtp":
+        monkeypatch.setattr(module, "is_pp_missing_parameter", lambda *_: False)
+    mapping = [("experts.w13_", f"experts.{i}.gate_proj.", i, "w1") for i in range(2)]
+    monkeypatch.setattr(module, "fused_moe_make_expert_params_mapping", lambda *args, **kwargs: mapping)
+
+    seen = []
+
+    def load_expert(param, weight, name, *, shard_id, expert_id, return_success):
+        assert return_success
+        seen.append(expert_id)
+        return expert_id == 0
+
+    prefix = "mtp.0" if path == "mtp" else "model.layers.0"
+    layer = "model.layers.0.mtp_block" if path == "mtp" else "model.layers.0"
+    fused_name = f"{layer}.mlp.experts.w13_weight"
+    model = cls.__new__(cls)
+    nn.Module.__init__(model)
+    model.model = nn.Module()
+    model.model.has_engram = False
+    model.config = SimpleNamespace(num_attention_heads=1, n_routed_experts=2)
+    model.num_redundant_experts = 0
+    model.quant_config = None
+    model.use_flashmla = False
+    param = nn.Parameter(torch.zeros(1))
+    param.weight_loader = load_expert
+    monkeypatch.setattr(model, "named_parameters", lambda: [(fused_name, param)])
+
+    weights = [(f"{prefix}.ffn.experts.{i}.w1.weight", torch.ones(1)) for i in range(2)]
+    assert model.load_weights(weights) == {fused_name}
+    assert seen == [0, 1]
